@@ -104,6 +104,19 @@ struct [[nodiscard]] Projection {
 		return Math::rad_to_deg(Math::atan(p_aspect * Math::tan(Math::deg_to_rad(p_fovx) * 0.5)) * 2.0);
 	}
 
+	// Equisolid (equal-area) fisheye projection utilities: r = 2f·sin(θ/2).
+	// Supports FOV > 180°. Cannot be expressed as a 4×4 projection matrix;
+	// actual fisheye rendering requires post-processing shaders.
+	//
+	// p_fov_degrees  – total field of view in degrees (e.g. 192 → ±96° from centre)
+	// p_image_radius – radius of the circular image in pixels (typically min(W,H)/2)
+	// p_focal_px     – focal length in pixels returned by equisolid_focal_px()
+	// p_dir          – normalised direction in camera space (X right, Y up, −Z forward)
+	// p_offset_px    – pixel offset from image centre, Y-up convention
+	static real_t equisolid_focal_px(real_t p_fov_degrees, real_t p_image_radius);
+	static Vector2 equisolid_project(const Vector3 &p_dir, real_t p_focal_px);
+	static Vector3 equisolid_unproject(const Vector2 &p_offset_px, real_t p_focal_px);
+
 	real_t get_z_far() const;
 	real_t get_z_near() const;
 	real_t get_aspect() const;

@@ -401,6 +401,47 @@ void Projection::set_frustum(real_t p_size, real_t p_aspect, Vector2 p_offset, r
 	set_frustum(-p_size / 2 + p_offset.x, +p_size / 2 + p_offset.x, -p_size / p_aspect / 2 + p_offset.y, +p_size / p_aspect / 2 + p_offset.y, p_near, p_far);
 }
 
+// ---------------------------------------------------------------------------
+// Equisolid (equal-area) fisheye utilities  –  r = 2f·sin(θ/2)
+// ---------------------------------------------------------------------------
+
+// Returns the focal length in pixels for a circular fisheye image whose full
+// field of view is p_fov_degrees and whose image-circle radius is p_image_radius.
+// Formula: r_edge = 2f·sin(FOV/4)  →  f = r_edge / (2·sin(FOV/4))
+real_t Projection::equisolid_focal_px(real_t p_fov_degrees, real_t p_image_radius) {
+	real_t quarter_fov_rad = Math::deg_to_rad(p_fov_degrees * (real_t)0.25);
+	real_t denom = (real_t)2.0 * Math::sin(quarter_fov_rad);
+	ERR_FAIL_COND_V(denom < (real_t)CMP_EPSILON, (real_t)0.0);
+	return p_image_radius / denom;
+}
+
+// Projects a normalised 3-D direction (camera space: X right, Y up, −Z forward)
+// to a 2-D pixel offset from the image centre (Y-up convention).
+Vector2 Projection::equisolid_project(const Vector3 &p_dir, real_t p_focal_px) {
+	Vector3 d = p_dir.normalized();
+	// θ = angle between ray and optical axis (−Z).  cos θ = −d.z
+	real_t cos_theta = CLAMP(-d.z, (real_t)-1.0, (real_t)1.0);
+	real_t theta = Math::acos(cos_theta); // [0, π]
+	real_t r = (real_t)2.0 * p_focal_px * Math::sin(theta * (real_t)0.5);
+	real_t phi = Math::atan2(d.y, d.x);
+	return Vector2(r * Math::cos(phi), r * Math::sin(phi));
+}
+
+// Inverse of equisolid_project: converts a pixel offset from the image centre
+// (Y-up) to a normalised 3-D direction in camera space (X right, Y up, −Z forward).
+Vector3 Projection::equisolid_unproject(const Vector2 &p_offset_px, real_t p_focal_px) {
+	real_t r = p_offset_px.length();
+	if (r < (real_t)CMP_EPSILON || p_focal_px < (real_t)CMP_EPSILON) {
+		return Vector3(0, 0, -1); // on optical axis
+	}
+	// θ = 2·asin(r / (2f))
+	real_t ratio = CLAMP(r / ((real_t)2.0 * p_focal_px), (real_t)-1.0, (real_t)1.0);
+	real_t theta = (real_t)2.0 * Math::asin(ratio);
+	real_t phi = Math::atan2(p_offset_px.y, p_offset_px.x);
+	real_t sin_theta = Math::sin(theta);
+	return Vector3(sin_theta * Math::cos(phi), sin_theta * Math::sin(phi), -Math::cos(theta));
+}
+
 real_t Projection::get_z_far() const {
 	// NOTE: This assumes z-facing near and far planes, i.e. that :
 	// - the matrix is a projection across z-axis (i.e. is invertible and columns[0][1], [0][3], [1][0] and [1][3] == 0)
