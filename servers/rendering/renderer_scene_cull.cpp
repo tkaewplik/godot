@@ -96,6 +96,15 @@ void RendererSceneCull::camera_set_orthogonal(RID p_camera, float p_size, float 
 	camera->zfar = p_z_far;
 }
 
+void RendererSceneCull::camera_set_equisolid(RID p_camera, float p_fov_degrees, float p_z_near, float p_z_far) {
+	Camera *camera = camera_owner.get_or_null(p_camera);
+	ERR_FAIL_NULL(camera);
+	camera->type = Camera::EQUISOLID;
+	camera->fov = p_fov_degrees;
+	camera->znear = p_z_near;
+	camera->zfar = p_z_far;
+}
+
 void RendererSceneCull::camera_set_frustum(RID p_camera, float p_size, Vector2 p_offset, float p_z_near, float p_z_far) {
 	Camera *camera = camera_owner.get_or_null(p_camera);
 	ERR_FAIL_NULL(camera);
@@ -2653,9 +2662,24 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 						camera->vaspect);
 				is_frustum = true;
 			} break;
+			case Camera::EQUISOLID: {
+				// Use a wide perspective for the GPU vertex transform.
+				// The vertex shader will override XY with the equisolid mapping.
+				float render_fov = MIN(camera->fov, 179.0f);
+				projection.set_perspective(
+						render_fov,
+						p_viewport_size.width / (float)p_viewport_size.height,
+						camera->znear,
+						camera->zfar,
+						camera->vaspect);
+			} break;
 		}
 
 		camera_data.set_camera(transform, projection, is_orthogonal, is_frustum, vaspect, jitter, taa_frame_count, camera->visible_layers);
+		if (camera->type == Camera::EQUISOLID) {
+			camera_data.is_equisolid = true;
+			camera_data.equisolid_fov = camera->fov;
+		}
 #ifndef XR_DISABLED
 	} else {
 		XRServer *xr_server = XRServer::get_singleton();
@@ -3153,7 +3177,33 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	/* STEP 2 - CULL */
 
-	Vector<Plane> planes = p_camera_data->main_projection.get_projection_planes(p_camera_data->main_transform);
+	Vector<Plane> planes;
+	if (p_camera_data->is_equisolid && p_camera_data->equisolid_fov > 170.0f) {
+		// Construct custom frustum planes for wide equisolid (> 170° FOV).
+		// Standard perspective planes break down near / past 90° half-angle.
+		float half_angle = Math::deg_to_rad(p_camera_data->equisolid_fov * 0.5f);
+		float ca = Math::cos(half_angle);
+		float sa = Math::sin(half_angle);
+		float znear = p_camera_data->main_projection.get_z_near();
+		float zfar = p_camera_data->main_projection.get_z_far();
+		// Side planes in camera local space (normals point OUTWARD from frustum).
+		// LEFT:   (-cos(α), 0, sin(α)), RIGHT:  (cos(α), 0, sin(α))
+		// BOTTOM: (0, -cos(α), sin(α)), TOP:    (0, cos(α), sin(α))
+		Plane local_planes[6] = {
+			Plane(Vector3(0, 0, 1), -znear),   // NEAR
+			Plane(Vector3(0, 0, -1), zfar),     // FAR
+			Plane(Vector3(-ca, 0, sa), 0),      // LEFT
+			Plane(Vector3(ca, 0, sa), 0),        // RIGHT
+			Plane(Vector3(0, -ca, sa), 0),      // BOTTOM
+			Plane(Vector3(0, ca, sa), 0),        // TOP
+		};
+		// Transform to world space.
+		for (int i = 0; i < 6; i++) {
+			planes.push_back(p_camera_data->main_transform.xform(local_planes[i]));
+		}
+	} else {
+		planes = p_camera_data->main_projection.get_projection_planes(p_camera_data->main_transform);
+	}
 	cull.frustum = Frustum(planes);
 
 	Vector<RID> directional_lights;

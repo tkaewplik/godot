@@ -33,6 +33,7 @@
 #include "core/math/projection.h"
 #include "core/math/transform_interpolator.h"
 #include "scene/main/viewport.h"
+#include <iostream>
 
 void Camera3D::_update_audio_listener_state() {
 }
@@ -90,8 +91,7 @@ void Camera3D::fti_update_servers_property() {
 			} break;
 			case PROJECTION_EQUISOLID: {
 				if (fisheye_fov.interpolate(f) || _near.interpolate(f) || _far.interpolate(f)) {
-					real_t render_fov = MIN((real_t)fisheye_fov.interpolated(), (real_t)170.0);
-					RS::get_singleton()->camera_set_perspective(camera, render_fov, _near.interpolated(), _far.interpolated());
+					RS::get_singleton()->camera_set_equisolid(camera, fisheye_fov.interpolated(), _near.interpolated(), _far.interpolated());
 				}
 			} break;
 		}
@@ -370,9 +370,7 @@ void Camera3D::set_equisolid(real_t p_fov_degrees, real_t p_z_near, real_t p_z_f
 	_far = p_z_far;
 	mode = PROJECTION_EQUISOLID;
 
-	// Use a wide perspective as the GPU-side matrix; actual fisheye requires shaders.
-	real_t render_fov = MIN(p_fov_degrees, (real_t)170.0);
-	RenderingServer::get_singleton()->camera_set_perspective(camera, render_fov, _near, _far);
+	RenderingServer::get_singleton()->camera_set_equisolid(camera, p_fov_degrees, _near, _far);
 	update_gizmos();
 	force_change = false;
 }
@@ -952,6 +950,7 @@ RID Camera3D::get_pyramid_shape_rid() {
 #endif // PHYSICS_3D_DISABLED
 
 Camera3D::Camera3D() {
+	std::cout << "Creating Camera3D" << std::endl;
 	camera = RenderingServer::get_singleton()->camera_create();
 	set_perspective(75.0, 0.05, 4000.0);
 	RenderingServer::get_singleton()->camera_set_cull_mask(camera, layers);

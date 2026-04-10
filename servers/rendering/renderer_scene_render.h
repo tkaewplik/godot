@@ -303,6 +303,8 @@ public:
 		uint32_t view_count;
 		bool is_orthogonal;
 		bool is_frustum;
+		bool is_equisolid = false;
+		float equisolid_fov = 0.0f; // total FOV in degrees when is_equisolid
 		uint32_t visible_layers;
 		bool vaspect;
 

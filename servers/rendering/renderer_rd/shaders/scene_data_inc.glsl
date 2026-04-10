@@ -81,4 +81,10 @@ struct SceneData {
 	float IBL_exposure_normalization;
 	uint camera_visible_layers;
 	float pass_alpha_multiplier;
+
+	// Equisolid fisheye projection.
+	uint equisolid_enabled;
+	float equisolid_focal_px;
+	float equisolid_r_max;
+	float _equisolid_pad;
 };

@@ -523,7 +523,23 @@ void vertex_shader(vec3 vertex_input,
 #ifdef OVERRIDE_POSITION
 	gl_Position = position;
 #else
-	gl_Position = projection_matrix * vec4(vertex_interp, 1.0);
+	if (scene_data.equisolid_enabled != 0u) {
+		// Equisolid (equal-area) fisheye: r = 2f·sin(θ/2).
+		// Replaces the linear projection with a nonlinear fisheye mapping,
+		// allowing FOV > 180°. Depth uses inverse-distance for reverse-Z.
+		vec3 vdir = normalize(vertex_interp);
+		float theta = acos(clamp(-vdir.z, -1.0, 1.0));
+		float r = 2.0 * scene_data.equisolid_focal_px * sin(theta * 0.5);
+		float phi = atan(vdir.y, vdir.x);
+		float ndc_x = (r * cos(phi)) / scene_data.equisolid_r_max;
+		float ndc_y = (r * sin(phi)) / scene_data.equisolid_r_max;
+		// Reverse-Z depth: near → 1, far → 0.  Use inverse-distance mapping.
+		float dist = length(vertex_interp);
+		float z_ndc = scene_data.z_near / max(dist, scene_data.z_near);
+		gl_Position = vec4(ndc_x, ndc_y, z_ndc, 1.0);
+	} else {
+		gl_Position = projection_matrix * vec4(vertex_interp, 1.0);
+	}
 #endif
 
 #ifdef USE_MULTIVIEW

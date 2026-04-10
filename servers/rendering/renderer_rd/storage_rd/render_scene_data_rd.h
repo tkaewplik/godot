@@ -49,6 +49,8 @@ public:
 	uint32_t camera_visible_layers;
 	bool cam_orthogonal = false;
 	bool cam_frustum = false;
+	bool cam_equisolid = false;
+	float cam_equisolid_fov = 0.0f;
 	bool flip_y = false;
 
 	// For billboards to cast correct shadows.
@@ -182,6 +184,12 @@ private:
 		float IBL_exposure_normalization; // Adjusts for baked exposure.
 		uint32_t camera_visible_layers;
 		float pass_alpha_multiplier;
+
+		// Equisolid fisheye projection – used in vertex shader to override XY.
+		uint32_t equisolid_enabled;
+		float equisolid_focal_px; // focal length in pixels
+		float equisolid_r_max;    // image circle radius in pixels
+		float _equisolid_pad;
 	};
 
 	struct UBODATA {
