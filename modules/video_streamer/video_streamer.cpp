@@ -184,12 +184,11 @@ void _worker_thread_func(void *p_userdata) {
 
 void VideoStreamer::configure(int p_width, int p_height, int p_fps, int p_bitrate_kbps, Codec p_codec) {
 	ERR_FAIL_COND(running);
-	ERR_FAIL_COND(p_width <= 0 || p_height <= 0);
 	ERR_FAIL_COND(p_fps <= 0);
 	ERR_FAIL_COND(p_bitrate_kbps <= 0);
-	// NVENC requires even dimensions for NV12.
-	ERR_FAIL_COND_MSG((p_width & 1) || (p_height & 1), "VideoStreamer: width and height must be even.");
 
+	// width/height are advisory only — start() always uses the source texture's
+	// real dimensions. Pass 0 to skip them entirely.
 	width = p_width;
 	height = p_height;
 	fps = p_fps;
@@ -217,19 +216,34 @@ void VideoStreamer::set_sdp_path(const String &p_path) {
 }
 
 Error VideoStreamer::start() {
-	print_line("VideoStreamer: starting...");
 	ERR_FAIL_COND_V(running, ERR_ALREADY_IN_USE);
-	ERR_FAIL_COND_V_MSG(width <= 0 || height <= 0, ERR_UNCONFIGURED, "VideoStreamer: configure() must be called before start().");
 	ERR_FAIL_COND_V_MSG(dest_host.is_empty(), ERR_UNCONFIGURED, "VideoStreamer: set_destination() must be called before start().");
 	ERR_FAIL_COND_V_MSG(!source_texture.is_valid(), ERR_UNCONFIGURED, "VideoStreamer: set_source_texture() must be called before start().");
 
 	RenderingDevice *rd = RenderingServer::get_singleton()->get_rendering_device();
 	ERR_FAIL_NULL_V_MSG(rd, ERR_UNAVAILABLE, "VideoStreamer: no RenderingDevice available.");
 
+	// Query the source texture for the authoritative dimensions and format.
+	// Whatever was passed to configure() for width/height is ignored — using
+	// the texture's real size is the only way to avoid stride mismatches.
 	RenderingDevice::TextureFormat tex_fmt = rd->texture_get_format(source_texture);
 	AVPixelFormat input_pix_fmt = _rd_format_to_av(tex_fmt.format);
 	ERR_FAIL_COND_V_MSG(input_pix_fmt == AV_PIX_FMT_NONE, ERR_UNAVAILABLE,
 			vformat("VideoStreamer: unsupported source texture format (%d). Only RGBA8/BGRA8/RGB8 are handled in Phase 1.", int(tex_fmt.format)));
+
+	const int src_w = int(tex_fmt.width);
+	const int src_h = int(tex_fmt.height);
+	ERR_FAIL_COND_V_MSG(src_w <= 0 || src_h <= 0, ERR_INVALID_PARAMETER, "VideoStreamer: source texture has zero size.");
+	ERR_FAIL_COND_V_MSG((src_w & 1) || (src_h & 1), ERR_INVALID_PARAMETER,
+			vformat("VideoStreamer: source texture dimensions must be even for NV12 (got %dx%d).", src_w, src_h));
+
+	if ((width > 0 && width != src_w) || (height > 0 && height != src_h)) {
+		WARN_PRINT(vformat("VideoStreamer: configure() w/h (%dx%d) ignored; using source texture size %dx%d.",
+				width, height, src_w, src_h));
+	}
+	width = src_w;
+	height = src_h;
+	print_line(vformat("VideoStreamer: starting %dx%d @ %d fps, %d kbps, format=%d", width, height, fps, bitrate_kbps, int(tex_fmt.format)));
 
 	impl = memnew(VideoStreamerImpl);
 	impl->width = width;
@@ -261,9 +275,11 @@ Error VideoStreamer::start() {
 	impl->codec_ctx->max_b_frames = 0;
 	impl->codec_ctx->thread_count = 1;
 
-	// RTP muxer needs parameter sets out-of-band in extradata so it can
-	// advertise them in the SDP as sprop-vps/sps/pps. Without this, NVENC
-	// inlines VPS/SPS/PPS in the bitstream and the receiver can't decode.
+	// RTP muxer wants parameter sets out-of-band in extradata so it can
+	// advertise them in the SDP as sprop-vps/sps/pps. NVENC, unlike x264,
+	// does NOT populate extradata during avcodec_open2 — it only fills it
+	// after encoding the first frame. We work around that below by encoding
+	// one dummy frame before initializing the muxer.
 	impl->codec_ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
 
 	av_opt_set(impl->codec_ctx->priv_data, "preset", "p1", 0);
@@ -277,6 +293,63 @@ Error VideoStreamer::start() {
 		_ff_log("avcodec_open2", ret);
 		stop();
 		return ERR_CANT_CREATE;
+	}
+
+	impl->frame = av_frame_alloc();
+	ERR_FAIL_NULL_V(impl->frame, ERR_CANT_CREATE);
+	impl->frame->format = AV_PIX_FMT_NV12;
+	impl->frame->width = width;
+	impl->frame->height = height;
+	ret = av_frame_get_buffer(impl->frame, 0);
+	if (ret < 0) {
+		_ff_log("av_frame_get_buffer", ret);
+		stop();
+		return ERR_CANT_CREATE;
+	}
+
+	impl->packet = av_packet_alloc();
+	ERR_FAIL_NULL_V(impl->packet, ERR_CANT_CREATE);
+
+	impl->sws_ctx = sws_getContext(width, height, input_pix_fmt,
+			width, height, AV_PIX_FMT_NV12,
+			SWS_BILINEAR, nullptr, nullptr, nullptr);
+	ERR_FAIL_NULL_V(impl->sws_ctx, ERR_CANT_CREATE);
+
+	// --- Prime extradata: encode one black frame and discard the packets so
+	// NVENC populates codec_ctx->extradata with VPS/SPS/PPS. ---
+	{
+		ret = av_frame_make_writable(impl->frame);
+		if (ret < 0) {
+			_ff_log("av_frame_make_writable", ret);
+			stop();
+			return ERR_CANT_CREATE;
+		}
+		// NV12 black: Y = 0, UV = 128.
+		memset(impl->frame->data[0], 0, impl->frame->linesize[0] * height);
+		memset(impl->frame->data[1], 128, impl->frame->linesize[1] * (height / 2));
+		impl->frame->pts = 0;
+		ret = avcodec_send_frame(impl->codec_ctx, impl->frame);
+		if (ret < 0) {
+			_ff_log("avcodec_send_frame (priming)", ret);
+			stop();
+			return ERR_CANT_CREATE;
+		}
+		while (true) {
+			int rret = avcodec_receive_packet(impl->codec_ctx, impl->packet);
+			if (rret == AVERROR(EAGAIN) || rret == AVERROR_EOF) {
+				break;
+			}
+			if (rret < 0) {
+				_ff_log("avcodec_receive_packet (priming)", rret);
+				break;
+			}
+			av_packet_unref(impl->packet);
+		}
+		if (impl->codec_ctx->extradata_size <= 0) {
+			WARN_PRINT("VideoStreamer: encoder did not produce extradata after priming; SDP will lack sprop-vps/sps/pps.");
+		} else {
+			print_line(vformat("VideoStreamer: extradata primed (%d bytes).", impl->codec_ctx->extradata_size));
+		}
 	}
 
 	String url = vformat("rtp://%s:%d?pkt_size=1316", dest_host, dest_port);
@@ -328,25 +401,8 @@ Error VideoStreamer::start() {
 		}
 	}
 
-	impl->frame = av_frame_alloc();
-	ERR_FAIL_NULL_V(impl->frame, ERR_CANT_CREATE);
-	impl->frame->format = AV_PIX_FMT_NV12;
-	impl->frame->width = width;
-	impl->frame->height = height;
-	ret = av_frame_get_buffer(impl->frame, 0);
-	if (ret < 0) {
-		_ff_log("av_frame_get_buffer", ret);
-		stop();
-		return ERR_CANT_CREATE;
-	}
-
-	impl->packet = av_packet_alloc();
-	ERR_FAIL_NULL_V(impl->packet, ERR_CANT_CREATE);
-
-	impl->sws_ctx = sws_getContext(width, height, input_pix_fmt,
-			width, height, AV_PIX_FMT_NV12,
-			SWS_BILINEAR, nullptr, nullptr, nullptr);
-	ERR_FAIL_NULL_V(impl->sws_ctx, ERR_CANT_CREATE);
+	// Reset PTS so the first user-supplied frame starts at 0 (the priming frame is discarded).
+	impl->pts_counter = 0;
 
 	impl->worker.start(_worker_thread_func, impl);
 
