@@ -1,4 +1,8 @@
 Import("env")
 
+# Add ffmpeg libs to the global env so they reach the final link stage.
+env.ParseConfig("pkg-config libavcodec libavformat libavutil libswscale --libs")
+
 module_env = env.Clone()
+module_env.ParseConfig("pkg-config libavcodec libavformat libavutil libswscale --cflags")
 module_env.add_source_files(env.modules_sources, "*.cpp")

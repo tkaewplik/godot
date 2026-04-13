@@ -1,12 +1,194 @@
 #include "video_streamer.h"
 
 #include "core/error/error_macros.h"
+#include "core/io/file_access.h"
+#include "core/object/callable_method_pointer.h"
+#include "core/os/condition_variable.h"
+#include "core/os/mutex.h"
+#include "core/os/thread.h"
+#include "core/string/print_string.h"
+#include "core/templates/local_vector.h"
+#include "servers/rendering/rendering_device.h"
+#include "servers/rendering/rendering_server.h"
+
+#include <atomic>
+#include <deque>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/opt.h>
+#include <libswscale/swscale.h>
+}
+
+// Internal encoder/worker state — kept out of the header to avoid leaking ffmpeg
+// includes into the rest of the build.
+class VideoStreamerImpl {
+public:
+	int width = 0;
+	int height = 0;
+	int fps = 60;
+	int bitrate_kbps = 8000;
+
+	AVPixelFormat input_pix_fmt = AV_PIX_FMT_NONE;
+	int input_stride = 0;
+
+	const AVCodec *codec = nullptr;
+	AVCodecContext *codec_ctx = nullptr;
+	AVFormatContext *fmt_ctx = nullptr;
+	AVStream *stream = nullptr;
+	AVFrame *frame = nullptr;
+	AVPacket *packet = nullptr;
+	SwsContext *sws_ctx = nullptr;
+
+	int64_t pts_counter = 0;
+
+	// Render thread → worker thread handoff.
+	// BinaryMutex (std::mutex) required: ConditionVariable::wait does not support recursive mutexes.
+	BinaryMutex queue_mutex;
+	ConditionVariable queue_cv;
+	std::deque<PackedByteArray> queue;
+	static constexpr size_t QUEUE_CAPACITY = 3;
+
+	std::atomic<bool> stop_requested = false;
+	std::atomic<int> dropped_frames = 0;
+
+	Thread worker;
+
+	void push_frame(const PackedByteArray &p_data) {
+		MutexLock<BinaryMutex> lock(queue_mutex);
+		if (queue.size() >= QUEUE_CAPACITY) {
+			queue.pop_front();
+			dropped_frames.fetch_add(1, std::memory_order_relaxed);
+		}
+		queue.push_back(p_data);
+		queue_cv.notify_one();
+	}
+
+	bool pop_frame(PackedByteArray &r_out) {
+		MutexLock<BinaryMutex> lock(queue_mutex);
+		while (queue.empty() && !stop_requested.load(std::memory_order_acquire)) {
+			queue_cv.wait(lock);
+		}
+		if (queue.empty()) {
+			return false;
+		}
+		r_out = queue.front();
+		queue.pop_front();
+		return true;
+	}
+
+	void signal_stop() {
+		{
+			MutexLock<BinaryMutex> lock(queue_mutex);
+			stop_requested.store(true, std::memory_order_release);
+		}
+		queue_cv.notify_all();
+	}
+};
+
+namespace {
+
+AVPixelFormat _rd_format_to_av(RenderingDevice::DataFormat p_fmt) {
+	switch (p_fmt) {
+		case RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM:
+		case RenderingDevice::DATA_FORMAT_R8G8B8A8_SRGB:
+			return AV_PIX_FMT_RGBA;
+		case RenderingDevice::DATA_FORMAT_B8G8R8A8_UNORM:
+		case RenderingDevice::DATA_FORMAT_B8G8R8A8_SRGB:
+			return AV_PIX_FMT_BGRA;
+		case RenderingDevice::DATA_FORMAT_R8G8B8_UNORM:
+		case RenderingDevice::DATA_FORMAT_R8G8B8_SRGB:
+			return AV_PIX_FMT_RGB24;
+		default:
+			return AV_PIX_FMT_NONE;
+	}
+}
+
+void _ff_log(const char *p_where, int p_err) {
+	char buf[256];
+	av_strerror(p_err, buf, sizeof(buf));
+	ERR_PRINT(vformat("VideoStreamer: %s failed: %s", p_where, String::utf8(buf)));
+}
+
+void _worker_thread_func(void *p_userdata) {
+	VideoStreamerImpl *impl = static_cast<VideoStreamerImpl *>(p_userdata);
+
+	const uint8_t *src_slices[4] = { nullptr, nullptr, nullptr, nullptr };
+	int src_strides[4] = { impl->input_stride, 0, 0, 0 };
+
+	while (true) {
+		PackedByteArray frame_bytes;
+		if (!impl->pop_frame(frame_bytes)) {
+			break; // stop requested and queue drained
+		}
+
+		const int expected = impl->input_stride * impl->height;
+		if (frame_bytes.size() < expected) {
+			ERR_PRINT(vformat("VideoStreamer: short frame (%d < %d), dropping.", frame_bytes.size(), expected));
+			continue;
+		}
+
+		src_slices[0] = frame_bytes.ptr();
+		sws_scale(impl->sws_ctx, src_slices, src_strides, 0, impl->height,
+				impl->frame->data, impl->frame->linesize);
+
+		impl->frame->pts = impl->pts_counter++;
+
+		int ret = avcodec_send_frame(impl->codec_ctx, impl->frame);
+		if (ret < 0) {
+			_ff_log("avcodec_send_frame", ret);
+			continue;
+		}
+
+		while (ret >= 0) {
+			ret = avcodec_receive_packet(impl->codec_ctx, impl->packet);
+			if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
+				break;
+			}
+			if (ret < 0) {
+				_ff_log("avcodec_receive_packet", ret);
+				break;
+			}
+			av_packet_rescale_ts(impl->packet, impl->codec_ctx->time_base, impl->stream->time_base);
+			impl->packet->stream_index = impl->stream->index;
+			int wret = av_interleaved_write_frame(impl->fmt_ctx, impl->packet);
+			if (wret < 0) {
+				_ff_log("av_interleaved_write_frame", wret);
+			}
+			av_packet_unref(impl->packet);
+		}
+	}
+
+	// Flush encoder.
+	avcodec_send_frame(impl->codec_ctx, nullptr);
+	while (true) {
+		int ret = avcodec_receive_packet(impl->codec_ctx, impl->packet);
+		if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
+			break;
+		}
+		if (ret < 0) {
+			break;
+		}
+		av_packet_rescale_ts(impl->packet, impl->codec_ctx->time_base, impl->stream->time_base);
+		impl->packet->stream_index = impl->stream->index;
+		av_interleaved_write_frame(impl->fmt_ctx, impl->packet);
+		av_packet_unref(impl->packet);
+	}
+
+	av_write_trailer(impl->fmt_ctx);
+}
+
+} // namespace
 
 void VideoStreamer::configure(int p_width, int p_height, int p_fps, int p_bitrate_kbps, Codec p_codec) {
 	ERR_FAIL_COND(running);
 	ERR_FAIL_COND(p_width <= 0 || p_height <= 0);
 	ERR_FAIL_COND(p_fps <= 0);
 	ERR_FAIL_COND(p_bitrate_kbps <= 0);
+	// NVENC requires even dimensions for NV12.
+	ERR_FAIL_COND_MSG((p_width & 1) || (p_height & 1), "VideoStreamer: width and height must be even.");
 
 	width = p_width;
 	height = p_height;
@@ -29,32 +211,228 @@ void VideoStreamer::set_source_texture(const RID &p_texture) {
 	source_texture = p_texture;
 }
 
+void VideoStreamer::set_sdp_path(const String &p_path) {
+	ERR_FAIL_COND(running);
+	sdp_path = p_path;
+}
+
 Error VideoStreamer::start() {
+	print_line("VideoStreamer: starting...");
 	ERR_FAIL_COND_V(running, ERR_ALREADY_IN_USE);
 	ERR_FAIL_COND_V_MSG(width <= 0 || height <= 0, ERR_UNCONFIGURED, "VideoStreamer: configure() must be called before start().");
 	ERR_FAIL_COND_V_MSG(dest_host.is_empty(), ERR_UNCONFIGURED, "VideoStreamer: set_destination() must be called before start().");
 	ERR_FAIL_COND_V_MSG(!source_texture.is_valid(), ERR_UNCONFIGURED, "VideoStreamer: set_source_texture() must be called before start().");
 
-	// TODO: ffmpeg encoder + RTP muxer + worker thread + frame source wired in next step.
+	RenderingDevice *rd = RenderingServer::get_singleton()->get_rendering_device();
+	ERR_FAIL_NULL_V_MSG(rd, ERR_UNAVAILABLE, "VideoStreamer: no RenderingDevice available.");
+
+	RenderingDevice::TextureFormat tex_fmt = rd->texture_get_format(source_texture);
+	AVPixelFormat input_pix_fmt = _rd_format_to_av(tex_fmt.format);
+	ERR_FAIL_COND_V_MSG(input_pix_fmt == AV_PIX_FMT_NONE, ERR_UNAVAILABLE,
+			vformat("VideoStreamer: unsupported source texture format (%d). Only RGBA8/BGRA8/RGB8 are handled in Phase 1.", int(tex_fmt.format)));
+
+	impl = memnew(VideoStreamerImpl);
+	impl->width = width;
+	impl->height = height;
+	impl->fps = fps;
+	impl->bitrate_kbps = bitrate_kbps;
+	impl->input_pix_fmt = input_pix_fmt;
+	impl->input_stride = width * av_get_bits_per_pixel(av_pix_fmt_desc_get(input_pix_fmt)) / 8;
+
+	const char *encoder_name = (codec == CODEC_HEVC) ? "hevc_nvenc" : "h264_nvenc";
+	impl->codec = avcodec_find_encoder_by_name(encoder_name);
+	if (!impl->codec) {
+		ERR_PRINT(vformat("VideoStreamer: NVENC encoder '%s' not available. Is ffmpeg built with --enable-nvenc and is libnvidia-encode installed?", encoder_name));
+		stop();
+		return ERR_UNAVAILABLE;
+	}
+
+	impl->codec_ctx = avcodec_alloc_context3(impl->codec);
+	ERR_FAIL_NULL_V(impl->codec_ctx, ERR_CANT_CREATE);
+	impl->codec_ctx->width = width;
+	impl->codec_ctx->height = height;
+	impl->codec_ctx->time_base = AVRational{ 1, fps };
+	impl->codec_ctx->framerate = AVRational{ fps, 1 };
+	impl->codec_ctx->pix_fmt = AV_PIX_FMT_NV12;
+	impl->codec_ctx->bit_rate = int64_t(bitrate_kbps) * 1000;
+	impl->codec_ctx->rc_max_rate = impl->codec_ctx->bit_rate;
+	impl->codec_ctx->rc_buffer_size = impl->codec_ctx->bit_rate / 2;
+	impl->codec_ctx->gop_size = fps * 2;
+	impl->codec_ctx->max_b_frames = 0;
+	impl->codec_ctx->thread_count = 1;
+
+	// RTP muxer needs parameter sets out-of-band in extradata so it can
+	// advertise them in the SDP as sprop-vps/sps/pps. Without this, NVENC
+	// inlines VPS/SPS/PPS in the bitstream and the receiver can't decode.
+	impl->codec_ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+
+	av_opt_set(impl->codec_ctx->priv_data, "preset", "p1", 0);
+	av_opt_set(impl->codec_ctx->priv_data, "tune", "ull", 0);
+	av_opt_set(impl->codec_ctx->priv_data, "zerolatency", "1", 0);
+	av_opt_set(impl->codec_ctx->priv_data, "rc", "cbr", 0);
+	av_opt_set(impl->codec_ctx->priv_data, "delay", "0", 0);
+
+	int ret = avcodec_open2(impl->codec_ctx, impl->codec, nullptr);
+	if (ret < 0) {
+		_ff_log("avcodec_open2", ret);
+		stop();
+		return ERR_CANT_CREATE;
+	}
+
+	String url = vformat("rtp://%s:%d?pkt_size=1316", dest_host, dest_port);
+	ret = avformat_alloc_output_context2(&impl->fmt_ctx, nullptr, "rtp", url.utf8().get_data());
+	if (ret < 0 || !impl->fmt_ctx) {
+		_ff_log("avformat_alloc_output_context2", ret);
+		stop();
+		return ERR_CANT_CREATE;
+	}
+
+	impl->stream = avformat_new_stream(impl->fmt_ctx, nullptr);
+	ERR_FAIL_NULL_V(impl->stream, ERR_CANT_CREATE);
+	impl->stream->time_base = impl->codec_ctx->time_base;
+	ret = avcodec_parameters_from_context(impl->stream->codecpar, impl->codec_ctx);
+	if (ret < 0) {
+		_ff_log("avcodec_parameters_from_context", ret);
+		stop();
+		return ERR_CANT_CREATE;
+	}
+
+	ret = avio_open(&impl->fmt_ctx->pb, url.utf8().get_data(), AVIO_FLAG_WRITE);
+	if (ret < 0) {
+		_ff_log("avio_open", ret);
+		stop();
+		return ERR_CANT_CREATE;
+	}
+
+	ret = avformat_write_header(impl->fmt_ctx, nullptr);
+	if (ret < 0) {
+		_ff_log("avformat_write_header", ret);
+		stop();
+		return ERR_CANT_CREATE;
+	}
+
+	// Generate and persist the SDP so a receiver (ffplay/VLC) can decode the stream.
+	{
+		char sdp_buf[4096];
+		AVFormatContext *ctxs[1] = { impl->fmt_ctx };
+		if (av_sdp_create(ctxs, 1, sdp_buf, sizeof(sdp_buf)) == 0) {
+			String sdp_str = String::utf8(sdp_buf);
+			print_line("VideoStreamer SDP:\n" + sdp_str);
+			Ref<FileAccess> f = FileAccess::open(sdp_path, FileAccess::WRITE);
+			if (f.is_valid()) {
+				f->store_string(sdp_str);
+				print_line(vformat("VideoStreamer: SDP written to %s", sdp_path));
+			} else {
+				WARN_PRINT(vformat("VideoStreamer: could not write SDP to %s", sdp_path));
+			}
+		}
+	}
+
+	impl->frame = av_frame_alloc();
+	ERR_FAIL_NULL_V(impl->frame, ERR_CANT_CREATE);
+	impl->frame->format = AV_PIX_FMT_NV12;
+	impl->frame->width = width;
+	impl->frame->height = height;
+	ret = av_frame_get_buffer(impl->frame, 0);
+	if (ret < 0) {
+		_ff_log("av_frame_get_buffer", ret);
+		stop();
+		return ERR_CANT_CREATE;
+	}
+
+	impl->packet = av_packet_alloc();
+	ERR_FAIL_NULL_V(impl->packet, ERR_CANT_CREATE);
+
+	impl->sws_ctx = sws_getContext(width, height, input_pix_fmt,
+			width, height, AV_PIX_FMT_NV12,
+			SWS_BILINEAR, nullptr, nullptr, nullptr);
+	ERR_FAIL_NULL_V(impl->sws_ctx, ERR_CANT_CREATE);
+
+	impl->worker.start(_worker_thread_func, impl);
+
 	running = true;
 	return OK;
 }
 
 void VideoStreamer::stop() {
-	if (!running) {
+	if (!impl) {
+		running = false;
 		return;
 	}
-	// TODO: tear down encoder and worker thread.
+
+	if (impl->worker.is_started()) {
+		impl->signal_stop();
+		impl->worker.wait_to_finish();
+	}
+
+	if (impl->sws_ctx) {
+		sws_freeContext(impl->sws_ctx);
+		impl->sws_ctx = nullptr;
+	}
+	if (impl->packet) {
+		av_packet_free(&impl->packet);
+	}
+	if (impl->frame) {
+		av_frame_free(&impl->frame);
+	}
+	if (impl->fmt_ctx) {
+		if (impl->fmt_ctx->pb) {
+			avio_closep(&impl->fmt_ctx->pb);
+		}
+		avformat_free_context(impl->fmt_ctx);
+		impl->fmt_ctx = nullptr;
+	}
+	if (impl->codec_ctx) {
+		avcodec_free_context(&impl->codec_ctx);
+	}
+
+	memdelete(impl);
+	impl = nullptr;
 	running = false;
+}
+
+void VideoStreamer::capture_frame() {
+	ERR_FAIL_COND(!running);
+	// Hop to the render thread; the actual readback must run there because
+	// RenderingDevice::texture_get_data_async is render-thread-guarded.
+	RenderingServer::get_singleton()->call_on_render_thread(callable_mp(this, &VideoStreamer::_dispatch_capture));
+}
+
+void VideoStreamer::_dispatch_capture() {
+	if (!running || !impl) {
+		return;
+	}
+	RenderingDevice *rd = RenderingServer::get_singleton()->get_rendering_device();
+	if (!rd) {
+		return;
+	}
+	rd->texture_get_data_async(source_texture, 0, callable_mp(this, &VideoStreamer::_on_frame_ready));
+}
+
+void VideoStreamer::_on_frame_ready(const PackedByteArray &p_data) {
+	if (!running || !impl) {
+		return;
+	}
+	impl->push_frame(p_data);
+}
+
+int VideoStreamer::get_dropped_frame_count() const {
+	if (!impl) {
+		return 0;
+	}
+	return impl->dropped_frames.load(std::memory_order_relaxed);
 }
 
 void VideoStreamer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("configure", "width", "height", "fps", "bitrate_kbps", "codec"), &VideoStreamer::configure, DEFVAL(CODEC_HEVC));
 	ClassDB::bind_method(D_METHOD("set_destination", "host", "port"), &VideoStreamer::set_destination);
 	ClassDB::bind_method(D_METHOD("set_source_texture", "texture"), &VideoStreamer::set_source_texture);
+	ClassDB::bind_method(D_METHOD("set_sdp_path", "path"), &VideoStreamer::set_sdp_path);
 	ClassDB::bind_method(D_METHOD("start"), &VideoStreamer::start);
 	ClassDB::bind_method(D_METHOD("stop"), &VideoStreamer::stop);
+	ClassDB::bind_method(D_METHOD("capture_frame"), &VideoStreamer::capture_frame);
 	ClassDB::bind_method(D_METHOD("is_running"), &VideoStreamer::is_running);
+	ClassDB::bind_method(D_METHOD("get_dropped_frame_count"), &VideoStreamer::get_dropped_frame_count);
 
 	BIND_ENUM_CONSTANT(CODEC_HEVC);
 	BIND_ENUM_CONSTANT(CODEC_H264);
