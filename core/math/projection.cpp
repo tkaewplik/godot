@@ -442,6 +442,41 @@ Vector3 Projection::equisolid_unproject(const Vector2 &p_offset_px, real_t p_foc
 	return Vector3(sin_theta * Math::cos(phi), sin_theta * Math::sin(phi), -Math::cos(theta));
 }
 
+// ---------- Equidistant (angle-linear) fisheye: r = f·θ ----------
+
+// Focal length: at the edge of the image circle, θ = FOV/2, so r_max = f·(FOV/2)
+// → f = r_max / (FOV_rad / 2)
+real_t Projection::equidistant_focal_px(real_t p_fov_degrees, real_t p_image_radius) {
+	real_t half_fov_rad = Math::deg_to_rad(p_fov_degrees * (real_t)0.5);
+	ERR_FAIL_COND_V(half_fov_rad < (real_t)CMP_EPSILON, (real_t)0.0);
+	return p_image_radius / half_fov_rad;
+}
+
+// Projects a normalised 3-D direction to a 2-D pixel offset from image centre.
+Vector2 Projection::equidistant_project(const Vector3 &p_dir, real_t p_focal_px) {
+	Vector3 d = p_dir.normalized();
+	real_t cos_theta = CLAMP(-d.z, (real_t)-1.0, (real_t)1.0);
+	real_t theta = Math::acos(cos_theta); // [0, π]
+	real_t r = p_focal_px * theta;
+	real_t phi = Math::atan2(d.y, d.x);
+	return Vector2(r * Math::cos(phi), r * Math::sin(phi));
+}
+
+// Inverse of equidistant_project.
+Vector3 Projection::equidistant_unproject(const Vector2 &p_offset_px, real_t p_focal_px) {
+	real_t r = p_offset_px.length();
+	if (r < (real_t)CMP_EPSILON || p_focal_px < (real_t)CMP_EPSILON) {
+		return Vector3(0, 0, -1);
+	}
+	real_t theta = r / p_focal_px;
+	if (theta > (real_t)Math::PI) {
+		theta = (real_t)Math::PI;
+	}
+	real_t phi = Math::atan2(p_offset_px.y, p_offset_px.x);
+	real_t sin_theta = Math::sin(theta);
+	return Vector3(sin_theta * Math::cos(phi), sin_theta * Math::sin(phi), -Math::cos(theta));
+}
+
 real_t Projection::get_z_far() const {
 	// NOTE: This assumes z-facing near and far planes, i.e. that :
 	// - the matrix is a projection across z-axis (i.e. is invertible and columns[0][1], [0][3], [1][0] and [1][3] == 0)

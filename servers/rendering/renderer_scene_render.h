@@ -304,7 +304,9 @@ public:
 		bool is_orthogonal;
 		bool is_frustum;
 		bool is_equisolid = false;
-		float equisolid_fov = 0.0f; // total FOV in degrees when is_equisolid
+		float equisolid_fov = 0.0f;
+		bool is_equidistant = false;
+		float equidistant_fov = 0.0f;
 		uint32_t visible_layers;
 		bool vaspect;
 

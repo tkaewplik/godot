@@ -117,6 +117,12 @@ struct [[nodiscard]] Projection {
 	static Vector2 equisolid_project(const Vector3 &p_dir, real_t p_focal_px);
 	static Vector3 equisolid_unproject(const Vector2 &p_offset_px, real_t p_focal_px);
 
+	// Equidistant (angle-linear) fisheye: r = f·θ.
+	// p_focal_px     – focal length in pixels returned by equidistant_focal_px()
+	static real_t equidistant_focal_px(real_t p_fov_degrees, real_t p_image_radius);
+	static Vector2 equidistant_project(const Vector3 &p_dir, real_t p_focal_px);
+	static Vector3 equidistant_unproject(const Vector2 &p_offset_px, real_t p_focal_px);
+
 	real_t get_z_far() const;
 	real_t get_z_near() const;
 	real_t get_aspect() const;

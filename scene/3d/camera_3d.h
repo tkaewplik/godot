@@ -45,7 +45,8 @@ public:
 		PROJECTION_PERSPECTIVE,
 		PROJECTION_ORTHOGONAL,
 		PROJECTION_FRUSTUM,
-		PROJECTION_EQUISOLID // fisheye equal-area: r = 2f·sin(θ/2), supports FOV > 180°
+		PROJECTION_EQUISOLID, // fisheye equal-area: r = 2f·sin(θ/2), supports FOV > 180°
+		PROJECTION_EQUIDISTANT // fisheye angle-linear: r = f·θ, supports FOV > 180°
 	};
 
 	enum KeepAspect {
@@ -145,6 +146,7 @@ public:
 	// Correct ray-casting (project_ray_normal / unproject_position) is provided.
 	// Hardware rendering uses a perspective fallback; true fisheye warping requires shaders.
 	void set_equisolid(real_t p_fov_degrees, real_t p_z_near, real_t p_z_far);
+	void set_equidistant(real_t p_fov_degrees, real_t p_z_near, real_t p_z_far);
 	void set_fisheye_fov(real_t p_fov);
 	real_t get_fisheye_fov() const;
 	void set_projection(Camera3D::ProjectionType p_mode);

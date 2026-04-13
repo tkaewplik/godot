@@ -105,6 +105,15 @@ void RendererSceneCull::camera_set_equisolid(RID p_camera, float p_fov_degrees, 
 	camera->zfar = p_z_far;
 }
 
+void RendererSceneCull::camera_set_equidistant(RID p_camera, float p_fov_degrees, float p_z_near, float p_z_far) {
+	Camera *camera = camera_owner.get_or_null(p_camera);
+	ERR_FAIL_NULL(camera);
+	camera->type = Camera::EQUIDISTANT;
+	camera->fov = p_fov_degrees;
+	camera->znear = p_z_near;
+	camera->zfar = p_z_far;
+}
+
 void RendererSceneCull::camera_set_frustum(RID p_camera, float p_size, Vector2 p_offset, float p_z_near, float p_z_far) {
 	Camera *camera = camera_owner.get_or_null(p_camera);
 	ERR_FAIL_NULL(camera);
@@ -2662,9 +2671,10 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 						camera->vaspect);
 				is_frustum = true;
 			} break;
-			case Camera::EQUISOLID: {
+			case Camera::EQUISOLID:
+			case Camera::EQUIDISTANT: {
 				// Use a wide perspective for the GPU vertex transform.
-				// The vertex shader will override XY with the equisolid mapping.
+				// The vertex shader will override XY with the fisheye mapping.
 				float render_fov = MIN(camera->fov, 179.0f);
 				projection.set_perspective(
 						render_fov,
@@ -2679,6 +2689,9 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 		if (camera->type == Camera::EQUISOLID) {
 			camera_data.is_equisolid = true;
 			camera_data.equisolid_fov = camera->fov;
+		} else if (camera->type == Camera::EQUIDISTANT) {
+			camera_data.is_equidistant = true;
+			camera_data.equidistant_fov = camera->fov;
 		}
 #ifndef XR_DISABLED
 	} else {
@@ -3178,10 +3191,16 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	/* STEP 2 - CULL */
 
 	Vector<Plane> planes;
-	if (p_camera_data->is_equisolid && p_camera_data->equisolid_fov > 170.0f) {
-		// Construct custom frustum planes for wide equisolid (> 170° FOV).
+	float fisheye_fov = 0.0f;
+	if (p_camera_data->is_equisolid) {
+		fisheye_fov = p_camera_data->equisolid_fov;
+	} else if (p_camera_data->is_equidistant) {
+		fisheye_fov = p_camera_data->equidistant_fov;
+	}
+	if (fisheye_fov > 170.0f) {
+		// Construct custom frustum planes for wide fisheye (> 170° FOV).
 		// Standard perspective planes break down near / past 90° half-angle.
-		float half_angle = Math::deg_to_rad(p_camera_data->equisolid_fov * 0.5f);
+		float half_angle = Math::deg_to_rad(fisheye_fov * 0.5f);
 		float ca = Math::cos(half_angle);
 		float sa = Math::sin(half_angle);
 		float znear = p_camera_data->main_projection.get_z_near();

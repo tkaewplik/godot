@@ -56,7 +56,8 @@ void Camera3D::fti_pump_property() {
 			size.pump();
 			frustum_offset.pump();
 		} break;
-		case PROJECTION_EQUISOLID: {
+		case PROJECTION_EQUISOLID:
+		case PROJECTION_EQUIDISTANT: {
 			fisheye_fov.pump();
 		} break;
 	}
@@ -94,6 +95,11 @@ void Camera3D::fti_update_servers_property() {
 					RS::get_singleton()->camera_set_equisolid(camera, fisheye_fov.interpolated(), _near.interpolated(), _far.interpolated());
 				}
 			} break;
+			case PROJECTION_EQUIDISTANT: {
+				if (fisheye_fov.interpolate(f) || _near.interpolate(f) || _far.interpolate(f)) {
+					RS::get_singleton()->camera_set_equidistant(camera, fisheye_fov.interpolated(), _near.interpolated(), _far.interpolated());
+				}
+			} break;
 		}
 	}
 
@@ -124,6 +130,9 @@ void Camera3D::_update_camera_mode() {
 		case PROJECTION_EQUISOLID: {
 			set_equisolid(fisheye_fov, _near, _far);
 		} break;
+		case PROJECTION_EQUIDISTANT: {
+			set_equidistant(fisheye_fov, _near, _far);
+		} break;
 	}
 	fti_notify_node_changed(false);
 }
@@ -143,7 +152,7 @@ void Camera3D::_validate_property(PropertyInfo &p_property) const {
 				p_property.usage = PROPERTY_USAGE_NO_EDITOR;
 			}
 		} else if (p_property.name == "fisheye_fov") {
-			if (mode != PROJECTION_EQUISOLID) {
+			if (mode != PROJECTION_EQUISOLID && mode != PROJECTION_EQUIDISTANT) {
 				p_property.usage = PROPERTY_USAGE_NO_EDITOR;
 			}
 		}
@@ -295,8 +304,9 @@ Projection Camera3D::_get_camera_projection(real_t p_near) const {
 		case PROJECTION_FRUSTUM: {
 			cm.set_frustum(size, viewport_size.aspect(), frustum_offset, p_near, _far);
 		} break;
-		case PROJECTION_EQUISOLID: {
-			// The rasteriser cannot express equisolid natively.
+		case PROJECTION_EQUISOLID:
+		case PROJECTION_EQUIDISTANT: {
+			// The rasteriser cannot express fisheye natively.
 			// Return a perspective matrix (capped at 170°) for culling / gizmos.
 			// Use project_ray_normal / unproject_position for accurate ray casting.
 			real_t render_fov = MIN((real_t)fisheye_fov, (real_t)170.0);
@@ -375,6 +385,21 @@ void Camera3D::set_equisolid(real_t p_fov_degrees, real_t p_z_near, real_t p_z_f
 	force_change = false;
 }
 
+void Camera3D::set_equidistant(real_t p_fov_degrees, real_t p_z_near, real_t p_z_far) {
+	if (!force_change && fisheye_fov == p_fov_degrees && p_z_near == _near && p_z_far == _far && mode == PROJECTION_EQUIDISTANT) {
+		return;
+	}
+
+	fisheye_fov = p_fov_degrees;
+	_near = p_z_near;
+	_far = p_z_far;
+	mode = PROJECTION_EQUIDISTANT;
+
+	RenderingServer::get_singleton()->camera_set_equidistant(camera, p_fov_degrees, _near, _far);
+	update_gizmos();
+	force_change = false;
+}
+
 void Camera3D::set_fisheye_fov(real_t p_fov) {
 	ERR_FAIL_COND(p_fov < 1.0 || p_fov > 360.0);
 	fisheye_fov = p_fov;
@@ -386,7 +411,7 @@ real_t Camera3D::get_fisheye_fov() const {
 }
 
 void Camera3D::set_projection(ProjectionType p_mode) {
-	if (p_mode == PROJECTION_PERSPECTIVE || p_mode == PROJECTION_ORTHOGONAL || p_mode == PROJECTION_FRUSTUM || p_mode == PROJECTION_EQUISOLID) {
+	if (p_mode == PROJECTION_PERSPECTIVE || p_mode == PROJECTION_ORTHOGONAL || p_mode == PROJECTION_FRUSTUM || p_mode == PROJECTION_EQUISOLID || p_mode == PROJECTION_EQUIDISTANT) {
 		mode = p_mode;
 		_update_camera_mode();
 		notify_property_list_changed();
@@ -452,16 +477,20 @@ Vector3 Camera3D::project_local_ray_normal(const Point2 &p_pos) const {
 
 	if (mode == PROJECTION_ORTHOGONAL) {
 		ray = Vector3(0, 0, -1);
-	} else if (mode == PROJECTION_EQUISOLID) {
-		// Convert the screen pixel to a 3-D ray using equisolid mapping.
-		// Image centre in pixels; Y is flipped from screen (down) to camera (up).
+	} else if (mode == PROJECTION_EQUISOLID || mode == PROJECTION_EQUIDISTANT) {
+		// Convert the screen pixel to a 3-D ray using fisheye mapping.
 		real_t cx = viewport_size.width * (real_t)0.5;
 		real_t cy = viewport_size.height * (real_t)0.5;
 		real_t nx = cpos.x - cx;
 		real_t ny = cy - cpos.y;
 		real_t r_max = MIN(viewport_size.width, viewport_size.height) * (real_t)0.5;
-		real_t f = Projection::equisolid_focal_px((real_t)fisheye_fov, r_max);
-		ray = Projection::equisolid_unproject(Vector2(nx, ny), f);
+		if (mode == PROJECTION_EQUISOLID) {
+			real_t f = Projection::equisolid_focal_px((real_t)fisheye_fov, r_max);
+			ray = Projection::equisolid_unproject(Vector2(nx, ny), f);
+		} else {
+			real_t f = Projection::equidistant_focal_px((real_t)fisheye_fov, r_max);
+			ray = Projection::equidistant_unproject(Vector2(nx, ny), f);
+		}
 	} else {
 		Projection cm = _get_camera_projection(_near);
 		Vector2 screen_he = cm.get_viewport_half_extents();
@@ -529,16 +558,20 @@ Point2 Camera3D::unproject_position(const Vector3 &p_pos) const {
 
 	Size2 viewport_size = get_viewport()->get_visible_rect().size;
 
-	if (mode == PROJECTION_EQUISOLID) {
-		// Transform to camera-local space (X right, Y up, −Z forward).
+	if (mode == PROJECTION_EQUISOLID || mode == PROJECTION_EQUIDISTANT) {
 		Vector3 local_pos = get_camera_transform().xform_inv(p_pos);
 		ERR_FAIL_COND_V(local_pos.z >= 0, Point2());
 		real_t cx = viewport_size.width * (real_t)0.5;
 		real_t cy = viewport_size.height * (real_t)0.5;
 		real_t r_max = MIN(viewport_size.width, viewport_size.height) * (real_t)0.5;
-		real_t f = Projection::equisolid_focal_px((real_t)fisheye_fov, r_max);
-		Vector2 offset = Projection::equisolid_project(local_pos.normalized(), f);
-		// offset is Y-up; screen Y is down.
+		Vector2 offset;
+		if (mode == PROJECTION_EQUISOLID) {
+			real_t f = Projection::equisolid_focal_px((real_t)fisheye_fov, r_max);
+			offset = Projection::equisolid_project(local_pos.normalized(), f);
+		} else {
+			real_t f = Projection::equidistant_focal_px((real_t)fisheye_fov, r_max);
+			offset = Projection::equidistant_project(local_pos.normalized(), f);
+		}
 		return Point2(cx + offset.x, cy - offset.y);
 	}
 
@@ -564,7 +597,7 @@ Point2 Camera3D::unproject_position(const Vector3 &p_pos) const {
 Vector3 Camera3D::project_position(const Point2 &p_point, real_t p_z_depth) const {
 	ERR_FAIL_COND_V_MSG(!is_inside_tree(), Vector3(), "Camera is not inside scene.");
 
-	if (mode == PROJECTION_EQUISOLID) {
+	if (mode == PROJECTION_EQUISOLID || mode == PROJECTION_EQUIDISTANT) {
 		if (p_z_depth == 0) {
 			return get_global_transform().origin;
 		}
@@ -572,12 +605,16 @@ Vector3 Camera3D::project_position(const Point2 &p_point, real_t p_z_depth) cons
 		real_t cx = viewport_size.width * (real_t)0.5;
 		real_t cy = viewport_size.height * (real_t)0.5;
 		real_t r_max = MIN(viewport_size.width, viewport_size.height) * (real_t)0.5;
-		real_t f = Projection::equisolid_focal_px((real_t)fisheye_fov, r_max);
-		// Pixel offset to Y-up convention.
 		Vector2 offset(p_point.x - cx, cy - p_point.y);
-		Vector3 local_dir = Projection::equisolid_unproject(offset, f);
+		Vector3 local_dir;
+		if (mode == PROJECTION_EQUISOLID) {
+			real_t f = Projection::equisolid_focal_px((real_t)fisheye_fov, r_max);
+			local_dir = Projection::equisolid_unproject(offset, f);
+		} else {
+			real_t f = Projection::equidistant_focal_px((real_t)fisheye_fov, r_max);
+			local_dir = Projection::equidistant_unproject(offset, f);
+		}
 		ERR_FAIL_COND_V(local_dir.z >= 0, get_global_transform().origin);
-		// Find the point along the ray where the camera-space z = −p_z_depth.
 		real_t t = p_z_depth / (-local_dir.z);
 		return get_camera_transform().xform(local_dir * t);
 	}
@@ -713,6 +750,7 @@ void Camera3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_orthogonal", "size", "z_near", "z_far"), &Camera3D::set_orthogonal);
 	ClassDB::bind_method(D_METHOD("set_frustum", "size", "offset", "z_near", "z_far"), &Camera3D::set_frustum);
 	ClassDB::bind_method(D_METHOD("set_equisolid", "fov", "z_near", "z_far"), &Camera3D::set_equisolid);
+	ClassDB::bind_method(D_METHOD("set_equidistant", "fov", "z_near", "z_far"), &Camera3D::set_equidistant);
 	ClassDB::bind_method(D_METHOD("set_fisheye_fov", "fov"), &Camera3D::set_fisheye_fov);
 	ClassDB::bind_method(D_METHOD("get_fisheye_fov"), &Camera3D::get_fisheye_fov);
 	ClassDB::bind_method(D_METHOD("make_current"), &Camera3D::make_current);
@@ -769,7 +807,7 @@ void Camera3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "h_offset", PROPERTY_HINT_NONE, "suffix:m"), "set_h_offset", "get_h_offset");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "v_offset", PROPERTY_HINT_NONE, "suffix:m"), "set_v_offset", "get_v_offset");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "doppler_tracking", PROPERTY_HINT_ENUM, "Disabled,Idle,Physics"), "set_doppler_tracking", "get_doppler_tracking");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "projection", PROPERTY_HINT_ENUM, "Perspective,Orthogonal,Frustum,Equisolid Fisheye"), "set_projection", "get_projection");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "projection", PROPERTY_HINT_ENUM, "Perspective,Orthogonal,Frustum,Equisolid Fisheye,Equidistant Fisheye"), "set_projection", "get_projection");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "current"), "set_current", "is_current");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "fov", PROPERTY_HINT_RANGE, "1,179,0.1,degrees"), "set_fov", "get_fov");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "fisheye_fov", PROPERTY_HINT_RANGE, "1,360,0.1,degrees"), "set_fisheye_fov", "get_fisheye_fov");
@@ -782,6 +820,7 @@ void Camera3D::_bind_methods() {
 	BIND_ENUM_CONSTANT(PROJECTION_ORTHOGONAL);
 	BIND_ENUM_CONSTANT(PROJECTION_FRUSTUM);
 	BIND_ENUM_CONSTANT(PROJECTION_EQUISOLID);
+	BIND_ENUM_CONSTANT(PROJECTION_EQUIDISTANT);
 
 	BIND_ENUM_CONSTANT(KEEP_WIDTH);
 	BIND_ENUM_CONSTANT(KEEP_HEIGHT);
