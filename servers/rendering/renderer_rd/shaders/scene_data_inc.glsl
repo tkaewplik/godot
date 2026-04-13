@@ -82,9 +82,9 @@ struct SceneData {
 	uint camera_visible_layers;
 	float pass_alpha_multiplier;
 
-	// Equisolid fisheye projection.
-	uint equisolid_enabled;
-	float equisolid_focal_px;
-	float equisolid_r_max;
-	float _equisolid_pad;
+	// Fisheye projection: 0 = off, 1 = equisolid, 2 = equidistant.
+	uint fisheye_mode;
+	float fisheye_focal_px;
+	float fisheye_r_max;
+	float _fisheye_pad;
 };

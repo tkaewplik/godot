@@ -260,18 +260,24 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RS::ViewportDebugDraw p
 	ubo.roughness_limiter_amount = render_scene_render->screen_space_roughness_limiter_get_amount();
 	ubo.roughness_limiter_limit = render_scene_render->screen_space_roughness_limiter_get_limit();
 
-	// Equisolid fisheye projection params for the vertex shader.
+	// Fisheye projection params for the vertex shader.
 	if (cam_equisolid && cam_equisolid_fov > 0.0f) {
 		float r_max = MIN(p_viewport_size.x, p_viewport_size.y) * 0.5f;
 		float quarter_fov = Math::deg_to_rad(cam_equisolid_fov * 0.25f);
 		float denom = 2.0f * Math::sin(quarter_fov);
-		ubo.equisolid_enabled = 1;
-		ubo.equisolid_focal_px = (denom > CMP_EPSILON) ? (r_max / denom) : 0.0f;
-		ubo.equisolid_r_max = r_max;
+		ubo.fisheye_mode = 1; // equisolid
+		ubo.fisheye_focal_px = (denom > CMP_EPSILON) ? (r_max / denom) : 0.0f;
+		ubo.fisheye_r_max = r_max;
+	} else if (cam_equidistant && cam_equidistant_fov > 0.0f) {
+		float r_max = MIN(p_viewport_size.x, p_viewport_size.y) * 0.5f;
+		float half_fov = Math::deg_to_rad(cam_equidistant_fov * 0.5f);
+		ubo.fisheye_mode = 2; // equidistant
+		ubo.fisheye_focal_px = (half_fov > CMP_EPSILON) ? (r_max / half_fov) : 0.0f;
+		ubo.fisheye_r_max = r_max;
 	} else {
-		ubo.equisolid_enabled = 0;
-		ubo.equisolid_focal_px = 0.0f;
-		ubo.equisolid_r_max = 0.0f;
+		ubo.fisheye_mode = 0;
+		ubo.fisheye_focal_px = 0.0f;
+		ubo.fisheye_r_max = 0.0f;
 	}
 
 	if (calculate_motion_vectors) {

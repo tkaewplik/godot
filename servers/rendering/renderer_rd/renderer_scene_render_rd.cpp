@@ -1343,6 +1343,8 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 		scene_data.cam_frustum = p_camera_data->is_frustum;
 		scene_data.cam_equisolid = p_camera_data->is_equisolid;
 		scene_data.cam_equisolid_fov = p_camera_data->equisolid_fov;
+		scene_data.cam_equidistant = p_camera_data->is_equidistant;
+		scene_data.cam_equidistant_fov = p_camera_data->equidistant_fov;
 		scene_data.camera_visible_layers = p_camera_data->visible_layers;
 		scene_data.taa_jitter = p_camera_data->taa_jitter;
 		scene_data.taa_frame_count = p_camera_data->taa_frame_count;
