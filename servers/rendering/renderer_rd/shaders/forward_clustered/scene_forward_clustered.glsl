@@ -537,7 +537,7 @@ void vertex_shader(vec3 vertex_input,
 		}
 		float phi = atan(vdir.y, vdir.x);
 		float ndc_x = (r * cos(phi)) / scene_data.fisheye_r_max;
-		float ndc_y = (r * sin(phi)) / scene_data.fisheye_r_max;
+		float ndc_y = -(r * sin(phi)) / scene_data.fisheye_r_max;
 		// Reverse-Z depth: near → 1, far → 0.  Use inverse-distance mapping.
 		float dist = length(vertex_interp);
 		float z_ndc = scene_data.z_near / max(dist, scene_data.z_near);
