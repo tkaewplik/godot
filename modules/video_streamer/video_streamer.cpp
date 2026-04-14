@@ -5,6 +5,7 @@
 #include "core/object/callable_method_pointer.h"
 #include "core/os/condition_variable.h"
 #include "core/os/mutex.h"
+#include "core/os/os.h"
 #include "core/os/thread.h"
 #include "core/string/print_string.h"
 #include "core/templates/local_vector.h"
@@ -48,25 +49,32 @@ public:
 	// BinaryMutex (std::mutex) required: ConditionVariable::wait does not support recursive mutexes.
 	BinaryMutex queue_mutex;
 	ConditionVariable queue_cv;
-	std::deque<PackedByteArray> queue;
+	struct QueuedFrame {
+		PackedByteArray data;
+		uint64_t capture_start_usec = 0;
+		uint64_t readback_done_usec = 0;
+	};
+	std::deque<QueuedFrame> queue;
 	static constexpr size_t QUEUE_CAPACITY = 3;
+
+	std::atomic<uint64_t> capture_start_usec = 0;
 
 	std::atomic<bool> stop_requested = false;
 	std::atomic<int> dropped_frames = 0;
 
 	Thread worker;
 
-	void push_frame(const PackedByteArray &p_data) {
+	void push_frame(const QueuedFrame &p_item) {
 		MutexLock<BinaryMutex> lock(queue_mutex);
 		if (queue.size() >= QUEUE_CAPACITY) {
 			queue.pop_front();
 			dropped_frames.fetch_add(1, std::memory_order_relaxed);
 		}
-		queue.push_back(p_data);
+		queue.push_back(p_item);
 		queue_cv.notify_one();
 	}
 
-	bool pop_frame(PackedByteArray &r_out) {
+	bool pop_frame(QueuedFrame &r_out) {
 		MutexLock<BinaryMutex> lock(queue_mutex);
 		while (queue.empty() && !stop_requested.load(std::memory_order_acquire)) {
 			queue_cv.wait(lock);
@@ -119,11 +127,13 @@ void _worker_thread_func(void *p_userdata) {
 	int src_strides[4] = { impl->input_stride, 0, 0, 0 };
 
 	while (true) {
-		PackedByteArray frame_bytes;
-		if (!impl->pop_frame(frame_bytes)) {
+		VideoStreamerImpl::QueuedFrame item;
+		if (!impl->pop_frame(item)) {
 			break; // stop requested and queue drained
 		}
+		const uint64_t t_pop = OS::get_singleton()->get_ticks_usec();
 
+		const PackedByteArray &frame_bytes = item.data;
 		const int expected = impl->input_stride * impl->height;
 		if (frame_bytes.size() < expected) {
 			ERR_PRINT(vformat("VideoStreamer: short frame (%d < %d), dropping.", frame_bytes.size(), expected));
@@ -133,6 +143,7 @@ void _worker_thread_func(void *p_userdata) {
 		src_slices[0] = frame_bytes.ptr();
 		sws_scale(impl->sws_ctx, src_slices, src_strides, 0, impl->height,
 				impl->frame->data, impl->frame->linesize);
+		const uint64_t t_sws = OS::get_singleton()->get_ticks_usec();
 
 		impl->frame->pts = impl->pts_counter++;
 
@@ -142,6 +153,8 @@ void _worker_thread_func(void *p_userdata) {
 			continue;
 		}
 
+		uint64_t write_usec = 0;
+		int pkt_count = 0;
 		while (ret >= 0) {
 			ret = avcodec_receive_packet(impl->codec_ctx, impl->packet);
 			if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
@@ -153,12 +166,24 @@ void _worker_thread_func(void *p_userdata) {
 			}
 			av_packet_rescale_ts(impl->packet, impl->codec_ctx->time_base, impl->stream->time_base);
 			impl->packet->stream_index = impl->stream->index;
+			const uint64_t t_w0 = OS::get_singleton()->get_ticks_usec();
 			int wret = av_interleaved_write_frame(impl->fmt_ctx, impl->packet);
+			write_usec += OS::get_singleton()->get_ticks_usec() - t_w0;
+			pkt_count++;
 			if (wret < 0) {
 				_ff_log("av_interleaved_write_frame", wret);
 			}
 			av_packet_unref(impl->packet);
 		}
+		const uint64_t t_end = OS::get_singleton()->get_ticks_usec();
+
+		const uint64_t readback_us = item.readback_done_usec - item.capture_start_usec;
+		const uint64_t queue_wait_us = t_pop - item.readback_done_usec;
+		const uint64_t sws_us = t_sws - t_pop;
+		const uint64_t encode_us = t_end - t_sws - write_usec;
+		const uint64_t total_us = t_end - item.capture_start_usec;
+		print_line(vformat("VideoStreamer perf: readback=%d us, queue_wait=%d us, sws=%d us, encode=%d us, rtp_write=%d us (%d pkts), total=%d us",
+				int(readback_us), int(queue_wait_us), int(sws_us), int(encode_us), int(write_usec), pkt_count, int(total_us)));
 	}
 
 	// Flush encoder.
@@ -449,6 +474,9 @@ void VideoStreamer::stop() {
 
 void VideoStreamer::capture_frame() {
 	ERR_FAIL_COND(!running);
+	// Stamp the capture origin here (on the caller thread) so the worker can
+	// report end-to-end latency relative to when the user asked for the frame.
+	impl->capture_start_usec.store(OS::get_singleton()->get_ticks_usec(), std::memory_order_relaxed);
 	// Hop to the render thread; the actual readback must run there because
 	// RenderingDevice::texture_get_data_async is render-thread-guarded.
 	RenderingServer::get_singleton()->call_on_render_thread(callable_mp(this, &VideoStreamer::_dispatch_capture));
@@ -469,7 +497,11 @@ void VideoStreamer::_on_frame_ready(const PackedByteArray &p_data) {
 	if (!running || !impl) {
 		return;
 	}
-	impl->push_frame(p_data);
+	VideoStreamerImpl::QueuedFrame item;
+	item.data = p_data;
+	item.capture_start_usec = impl->capture_start_usec.load(std::memory_order_relaxed);
+	item.readback_done_usec = OS::get_singleton()->get_ticks_usec();
+	impl->push_frame(item);
 }
 
 int VideoStreamer::get_dropped_frame_count() const {
