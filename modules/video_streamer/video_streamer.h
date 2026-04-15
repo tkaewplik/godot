@@ -47,8 +47,8 @@ private:
 	bool running = false;
 	VideoStreamerImpl *impl = nullptr;
 
-	void _dispatch_capture();
-	void _on_frame_ready(const PackedByteArray &p_data);
+	void _dispatch_capture(uint64_t p_capture_start_usec);
+	void _on_frame_ready(const PackedByteArray &p_data, uint64_t p_capture_start_usec, uint64_t p_dispatch_usec, uint64_t p_async_issued_usec);
 
 protected:
 	static void _bind_methods();

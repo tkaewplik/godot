@@ -52,15 +52,21 @@ public:
 	struct QueuedFrame {
 		PackedByteArray data;
 		uint64_t capture_start_usec = 0;
+		uint64_t dispatch_usec = 0;
+		uint64_t async_issued_usec = 0;
 		uint64_t readback_done_usec = 0;
 	};
 	std::deque<QueuedFrame> queue;
 	static constexpr size_t QUEUE_CAPACITY = 3;
 
-	std::atomic<uint64_t> capture_start_usec = 0;
 
 	std::atomic<bool> stop_requested = false;
 	std::atomic<int> dropped_frames = 0;
+
+	// Rolling UDP send-rate state (worker thread only).
+	uint64_t last_send_usec = 0;
+	uint64_t window_start_usec = 0;
+	int window_frame_count = 0;
 
 	Thread worker;
 
@@ -74,14 +80,16 @@ public:
 		queue_cv.notify_one();
 	}
 
-	bool pop_frame(QueuedFrame &r_out) {
+	bool pop_frame(QueuedFrame &r_out, size_t &r_depth_before_pop) {
 		MutexLock<BinaryMutex> lock(queue_mutex);
 		while (queue.empty() && !stop_requested.load(std::memory_order_acquire)) {
 			queue_cv.wait(lock);
 		}
 		if (queue.empty()) {
+			r_depth_before_pop = 0;
 			return false;
 		}
+		r_depth_before_pop = queue.size();
 		r_out = queue.front();
 		queue.pop_front();
 		return true;
@@ -128,10 +136,14 @@ void _worker_thread_func(void *p_userdata) {
 
 	while (true) {
 		VideoStreamerImpl::QueuedFrame item;
-		if (!impl->pop_frame(item)) {
+		size_t depth_before_pop = 0;
+		if (!impl->pop_frame(item, depth_before_pop)) {
 			break; // stop requested and queue drained
 		}
 		const uint64_t t_pop = OS::get_singleton()->get_ticks_usec();
+		const int dropped_total = impl->dropped_frames.load(std::memory_order_relaxed);
+		print_line(vformat("VideoStreamer queue: depth_before_pop=%d (cap=%d), dropped_total=%d",
+				int(depth_before_pop), int(VideoStreamerImpl::QUEUE_CAPACITY), dropped_total));
 
 		const PackedByteArray &frame_bytes = item.data;
 		const int expected = impl->input_stride * impl->height;
@@ -177,13 +189,39 @@ void _worker_thread_func(void *p_userdata) {
 		}
 		const uint64_t t_end = OS::get_singleton()->get_ticks_usec();
 
+		// UDP send rate: instantaneous (gap since previous send) + windowed avg over ~1s.
+		double inst_hz = 0.0;
+		if (impl->last_send_usec != 0) {
+			const uint64_t dt = t_end - impl->last_send_usec;
+			if (dt > 0) {
+				inst_hz = 1e6 / double(dt);
+			}
+		}
+		impl->last_send_usec = t_end;
+		if (impl->window_start_usec == 0) {
+			impl->window_start_usec = t_end;
+		}
+		impl->window_frame_count++;
+		const uint64_t window_elapsed = t_end - impl->window_start_usec;
+		double window_hz = 0.0;
+		if (window_elapsed >= 1'000'000) {
+			window_hz = double(impl->window_frame_count) * 1e6 / double(window_elapsed);
+			print_line(vformat("VideoStreamer send rate: inst=%.1f Hz, window_avg=%.1f Hz (%d frames / %d ms)",
+					inst_hz, window_hz, impl->window_frame_count, int(window_elapsed / 1000)));
+			impl->window_start_usec = t_end;
+			impl->window_frame_count = 0;
+		}
+
+		const uint64_t render_thread_wait_us = item.dispatch_usec - item.capture_start_usec;
+		const uint64_t async_call_us = item.async_issued_usec - item.dispatch_usec;
+		const uint64_t gpu_copy_us = item.readback_done_usec - item.async_issued_usec;
 		const uint64_t readback_us = item.readback_done_usec - item.capture_start_usec;
 		const uint64_t queue_wait_us = t_pop - item.readback_done_usec;
 		const uint64_t sws_us = t_sws - t_pop;
 		const uint64_t encode_us = t_end - t_sws - write_usec;
 		const uint64_t total_us = t_end - item.capture_start_usec;
-		print_line(vformat("VideoStreamer perf: readback=%d us, queue_wait=%d us, sws=%d us, encode=%d us, rtp_write=%d us (%d pkts), total=%d us",
-				int(readback_us), int(queue_wait_us), int(sws_us), int(encode_us), int(write_usec), pkt_count, int(total_us)));
+		print_line(vformat("VideoStreamer perf: rt_wait=%d us, async_call=%d us, gpu_copy=%d us, readback=%d us, queue_wait=%d us, sws=%d us, encode=%d us, rtp_write=%d us (%d pkts), total=%d us",
+				int(render_thread_wait_us), int(async_call_us), int(gpu_copy_us), int(readback_us), int(queue_wait_us), int(sws_us), int(encode_us), int(write_usec), pkt_count, int(total_us)));
 	}
 
 	// Flush encoder.
@@ -474,15 +512,15 @@ void VideoStreamer::stop() {
 
 void VideoStreamer::capture_frame() {
 	ERR_FAIL_COND(!running);
-	// Stamp the capture origin here (on the caller thread) so the worker can
-	// report end-to-end latency relative to when the user asked for the frame.
-	impl->capture_start_usec.store(OS::get_singleton()->get_ticks_usec(), std::memory_order_relaxed);
-	// Hop to the render thread; the actual readback must run there because
-	// RenderingDevice::texture_get_data_async is render-thread-guarded.
-	RenderingServer::get_singleton()->call_on_render_thread(callable_mp(this, &VideoStreamer::_dispatch_capture));
+	// Stamp on the caller thread, then bind the value into the render-thread
+	// task so each in-flight frame carries its own timestamps — avoids races
+	// when multiple captures overlap.
+	const uint64_t t_capture = OS::get_singleton()->get_ticks_usec();
+	RenderingServer::get_singleton()->call_on_render_thread(
+			callable_mp(this, &VideoStreamer::_dispatch_capture).bind(t_capture));
 }
 
-void VideoStreamer::_dispatch_capture() {
+void VideoStreamer::_dispatch_capture(uint64_t p_capture_start_usec) {
 	if (!running || !impl) {
 		return;
 	}
@@ -490,16 +528,21 @@ void VideoStreamer::_dispatch_capture() {
 	if (!rd) {
 		return;
 	}
-	rd->texture_get_data_async(source_texture, 0, callable_mp(this, &VideoStreamer::_on_frame_ready));
+	const uint64_t t_dispatch = OS::get_singleton()->get_ticks_usec();
+	rd->texture_get_data_async(source_texture, 0,
+			callable_mp(this, &VideoStreamer::_on_frame_ready)
+					.bind(p_capture_start_usec, t_dispatch, OS::get_singleton()->get_ticks_usec()));
 }
 
-void VideoStreamer::_on_frame_ready(const PackedByteArray &p_data) {
+void VideoStreamer::_on_frame_ready(const PackedByteArray &p_data, uint64_t p_capture_start_usec, uint64_t p_dispatch_usec, uint64_t p_async_issued_usec) {
 	if (!running || !impl) {
 		return;
 	}
 	VideoStreamerImpl::QueuedFrame item;
 	item.data = p_data;
-	item.capture_start_usec = impl->capture_start_usec.load(std::memory_order_relaxed);
+	item.capture_start_usec = p_capture_start_usec;
+	item.dispatch_usec = p_dispatch_usec;
+	item.async_issued_usec = p_async_issued_usec;
 	item.readback_done_usec = OS::get_singleton()->get_ticks_usec();
 	impl->push_frame(item);
 }
