@@ -4,6 +4,7 @@
 #include "core/string/ustring.h"
 #include "core/templates/rid.h"
 #include "core/variant/variant.h"
+#include <chrono>
 
 // Low-latency viewport streamer. Captures a RenderingDevice texture each frame,
 // hardware-encodes it via NVENC (HEVC) through ffmpeg, and pushes the bitstream
@@ -21,6 +22,20 @@
 //   ...
 //   vs.stop()
 class VideoStreamerImpl;
+
+using namespace std::chrono_literals;
+
+struct TracableFrame {
+	PackedByteArray data;
+	std::chrono::system_clock::time_point barcode_ts;
+	std::chrono::system_clock::time_point capture_start;
+	std::chrono::system_clock::time_point dispatch;
+	std::chrono::system_clock::time_point async_issued;
+	std::chrono::system_clock::time_point readback_done;
+	std::chrono::system_clock::time_point pop_frame;
+	std::chrono::system_clock::time_point avcodec_send_frame;
+	std::chrono::system_clock::time_point avcodec_receive_packet;
+};
 
 class VideoStreamer : public RefCounted {
 	GDCLASS(VideoStreamer, RefCounted);
@@ -44,11 +59,12 @@ private:
 
 	RID source_texture;
 
+	bool use_async_readback = true;
 	bool running = false;
 	VideoStreamerImpl *impl = nullptr;
 
-	void _dispatch_capture(uint64_t p_capture_start_usec);
-	void _on_frame_ready(const PackedByteArray &p_data, uint64_t p_capture_start_usec, uint64_t p_dispatch_usec, uint64_t p_async_issued_usec);
+	void _dispatch_capture();
+	void _on_frame_ready(const PackedByteArray &p_data);
 
 protected:
 	static void _bind_methods();
@@ -58,10 +74,12 @@ public:
 	void set_destination(const String &p_host, int p_port);
 	void set_source_texture(const RID &p_texture);
 	void set_sdp_path(const String &p_path);
+	void set_use_async_readback(bool p_enabled);
+	bool get_use_async_readback() const { return use_async_readback; }
 
 	Error start();
 	void stop();
-	void capture_frame();
+	void capture_frame(uint64_t current_barcode_ts);
 
 	bool is_running() const { return running; }
 	int get_dropped_frame_count() const;

@@ -45,20 +45,22 @@ public:
 
 	int64_t pts_counter = 0;
 
+	// Side-channel queues for passing TracableFrame between pipeline stages
+	// without going through Variant/bind.
+	// capture_frame → _dispatch_capture (main thread → render thread)
+	BinaryMutex pending_dispatch_mutex;
+	std::deque<TracableFrame> pending_dispatch;
+	// _dispatch_capture → _on_frame_ready (render thread → async callback)
+	BinaryMutex pending_readback_mutex;
+	std::deque<TracableFrame> pending_readback;
+
 	// Render thread → worker thread handoff.
 	// BinaryMutex (std::mutex) required: ConditionVariable::wait does not support recursive mutexes.
 	BinaryMutex queue_mutex;
 	ConditionVariable queue_cv;
-	struct QueuedFrame {
-		PackedByteArray data;
-		uint64_t capture_start_usec = 0;
-		uint64_t dispatch_usec = 0;
-		uint64_t async_issued_usec = 0;
-		uint64_t readback_done_usec = 0;
-	};
-	std::deque<QueuedFrame> queue;
-	static constexpr size_t QUEUE_CAPACITY = 3;
 
+	std::deque<TracableFrame> queue;
+	static constexpr size_t QUEUE_CAPACITY = 3;
 
 	std::atomic<bool> stop_requested = false;
 	std::atomic<int> dropped_frames = 0;
@@ -70,7 +72,7 @@ public:
 
 	Thread worker;
 
-	void push_frame(const QueuedFrame &p_item) {
+	void push_frame(const TracableFrame &p_item) {
 		MutexLock<BinaryMutex> lock(queue_mutex);
 		if (queue.size() >= QUEUE_CAPACITY) {
 			queue.pop_front();
@@ -80,7 +82,7 @@ public:
 		queue_cv.notify_one();
 	}
 
-	bool pop_frame(QueuedFrame &r_out, size_t &r_depth_before_pop) {
+	bool pop_frame(TracableFrame &r_out, size_t &r_depth_before_pop) {
 		MutexLock<BinaryMutex> lock(queue_mutex);
 		while (queue.empty() && !stop_requested.load(std::memory_order_acquire)) {
 			queue_cv.wait(lock);
@@ -105,6 +107,14 @@ public:
 };
 
 namespace {
+
+int64_t _ts_ms(std::chrono::system_clock::time_point tp) {
+	return std::chrono::duration_cast<std::chrono::milliseconds>(tp.time_since_epoch()).count();
+}
+
+int64_t _ts_gap(std::chrono::system_clock::time_point cur, std::chrono::system_clock::time_point prev) {
+	return _ts_ms(cur) - _ts_ms(prev);
+}
 
 AVPixelFormat _rd_format_to_av(RenderingDevice::DataFormat p_fmt) {
 	switch (p_fmt) {
@@ -135,17 +145,17 @@ void _worker_thread_func(void *p_userdata) {
 	int src_strides[4] = { impl->input_stride, 0, 0, 0 };
 
 	while (true) {
-		VideoStreamerImpl::QueuedFrame item;
+		TracableFrame frame;
 		size_t depth_before_pop = 0;
-		if (!impl->pop_frame(item, depth_before_pop)) {
+		if (!impl->pop_frame(frame, depth_before_pop)) {
 			break; // stop requested and queue drained
 		}
-		const uint64_t t_pop = OS::get_singleton()->get_ticks_usec();
+		frame.pop_frame = std::chrono::system_clock::now();
 		const int dropped_total = impl->dropped_frames.load(std::memory_order_relaxed);
 		print_line(vformat("VideoStreamer queue: depth_before_pop=%d (cap=%d), dropped_total=%d",
 				int(depth_before_pop), int(VideoStreamerImpl::QUEUE_CAPACITY), dropped_total));
 
-		const PackedByteArray &frame_bytes = item.data;
+		const PackedByteArray &frame_bytes = frame.data;
 		const int expected = impl->input_stride * impl->height;
 		if (frame_bytes.size() < expected) {
 			ERR_PRINT(vformat("VideoStreamer: short frame (%d < %d), dropping.", frame_bytes.size(), expected));
@@ -155,7 +165,6 @@ void _worker_thread_func(void *p_userdata) {
 		src_slices[0] = frame_bytes.ptr();
 		sws_scale(impl->sws_ctx, src_slices, src_strides, 0, impl->height,
 				impl->frame->data, impl->frame->linesize);
-		const uint64_t t_sws = OS::get_singleton()->get_ticks_usec();
 
 		impl->frame->pts = impl->pts_counter++;
 
@@ -164,6 +173,8 @@ void _worker_thread_func(void *p_userdata) {
 			_ff_log("avcodec_send_frame", ret);
 			continue;
 		}
+
+		frame.avcodec_send_frame = std::chrono::system_clock::now();
 
 		uint64_t write_usec = 0;
 		int pkt_count = 0;
@@ -187,6 +198,7 @@ void _worker_thread_func(void *p_userdata) {
 			}
 			av_packet_unref(impl->packet);
 		}
+		frame.avcodec_receive_packet = std::chrono::system_clock::now();
 		const uint64_t t_end = OS::get_singleton()->get_ticks_usec();
 
 		// UDP send rate: instantaneous (gap since previous send) + windowed avg over ~1s.
@@ -212,16 +224,16 @@ void _worker_thread_func(void *p_userdata) {
 			impl->window_frame_count = 0;
 		}
 
-		const uint64_t render_thread_wait_us = item.dispatch_usec - item.capture_start_usec;
-		const uint64_t async_call_us = item.async_issued_usec - item.dispatch_usec;
-		const uint64_t gpu_copy_us = item.readback_done_usec - item.async_issued_usec;
-		const uint64_t readback_us = item.readback_done_usec - item.capture_start_usec;
-		const uint64_t queue_wait_us = t_pop - item.readback_done_usec;
-		const uint64_t sws_us = t_sws - t_pop;
-		const uint64_t encode_us = t_end - t_sws - write_usec;
-		const uint64_t total_us = t_end - item.capture_start_usec;
-		print_line(vformat("VideoStreamer perf: rt_wait=%d us, async_call=%d us, gpu_copy=%d us, readback=%d us, queue_wait=%d us, sws=%d us, encode=%d us, rtp_write=%d us (%d pkts), total=%d us",
-				int(render_thread_wait_us), int(async_call_us), int(gpu_copy_us), int(readback_us), int(queue_wait_us), int(sws_us), int(encode_us), int(write_usec), pkt_count, int(total_us)));
+		print_line(vformat("ts=%d | capture_start=%d (+%d ms) | dispatch=%d (+%d ms) | async_issued=%d (+%d ms) | readback_done=%d (+%d ms) | pop_frame=%d (+%d ms) | avcodec_send_frame=%d (+%d ms) | avcodec_receive_packet=%d (+%d ms) | total=%d ms",
+					_ts_ms(frame.barcode_ts),
+					_ts_ms(frame.capture_start), _ts_gap(frame.capture_start, frame.barcode_ts),
+					_ts_ms(frame.dispatch), _ts_gap(frame.dispatch, frame.capture_start),
+					_ts_ms(frame.async_issued), _ts_gap(frame.async_issued, frame.dispatch),
+					_ts_ms(frame.readback_done), _ts_gap(frame.readback_done, frame.async_issued),
+					_ts_ms(frame.pop_frame), _ts_gap(frame.pop_frame, frame.readback_done),
+					_ts_ms(frame.avcodec_send_frame), _ts_gap(frame.avcodec_send_frame, frame.pop_frame),
+					_ts_ms(frame.avcodec_receive_packet), _ts_gap(frame.avcodec_receive_packet, frame.avcodec_send_frame),
+					_ts_gap(frame.avcodec_receive_packet, frame.barcode_ts)));
 	}
 
 	// Flush encoder.
@@ -276,6 +288,11 @@ void VideoStreamer::set_source_texture(const RID &p_texture) {
 void VideoStreamer::set_sdp_path(const String &p_path) {
 	ERR_FAIL_COND(running);
 	sdp_path = p_path;
+}
+
+void VideoStreamer::set_use_async_readback(bool p_enabled) {
+	ERR_FAIL_COND(running);
+	use_async_readback = p_enabled;
 }
 
 Error VideoStreamer::start() {
@@ -510,17 +527,22 @@ void VideoStreamer::stop() {
 	running = false;
 }
 
-void VideoStreamer::capture_frame() {
+void VideoStreamer::capture_frame(uint64_t current_barcode_ts) {
 	ERR_FAIL_COND(!running);
-	// Stamp on the caller thread, then bind the value into the render-thread
-	// task so each in-flight frame carries its own timestamps — avoids races
-	// when multiple captures overlap.
-	const uint64_t t_capture = OS::get_singleton()->get_ticks_usec();
+
+	TracableFrame frame;
+	frame.barcode_ts = std::chrono::time_point<std::chrono::system_clock,
+			std::chrono::milliseconds>(std::chrono::milliseconds(current_barcode_ts));
+	frame.capture_start = std::chrono::system_clock::now();
+	{
+		MutexLock<BinaryMutex> lock(impl->pending_dispatch_mutex);
+		impl->pending_dispatch.push_back(frame);
+	}
 	RenderingServer::get_singleton()->call_on_render_thread(
-			callable_mp(this, &VideoStreamer::_dispatch_capture).bind(t_capture));
+			callable_mp(this, &VideoStreamer::_dispatch_capture));
 }
 
-void VideoStreamer::_dispatch_capture(uint64_t p_capture_start_usec) {
+void VideoStreamer::_dispatch_capture() {
 	if (!running || !impl) {
 		return;
 	}
@@ -528,23 +550,53 @@ void VideoStreamer::_dispatch_capture(uint64_t p_capture_start_usec) {
 	if (!rd) {
 		return;
 	}
-	const uint64_t t_dispatch = OS::get_singleton()->get_ticks_usec();
-	rd->texture_get_data_async(source_texture, 0,
-			callable_mp(this, &VideoStreamer::_on_frame_ready)
-					.bind(p_capture_start_usec, t_dispatch, OS::get_singleton()->get_ticks_usec()));
+
+	TracableFrame frame;
+	{
+		MutexLock<BinaryMutex> lock(impl->pending_dispatch_mutex);
+		if (impl->pending_dispatch.empty()) {
+			return;
+		}
+		frame = impl->pending_dispatch.front();
+		impl->pending_dispatch.pop_front();
+	}
+	frame.dispatch = std::chrono::system_clock::now();
+
+	if (use_async_readback) {
+		frame.async_issued = std::chrono::system_clock::now();
+		{
+			MutexLock<BinaryMutex> lock(impl->pending_readback_mutex);
+			impl->pending_readback.push_back(frame);
+		}
+		rd->texture_get_data_async(source_texture, 0,
+				callable_mp(this, &VideoStreamer::_on_frame_ready));
+	} else {
+		// Sync path: blocks the render thread until the GPU finishes the copy.
+		frame.async_issued = std::chrono::system_clock::now();
+		PackedByteArray data = rd->texture_get_data(source_texture, 0);
+		frame.readback_done = std::chrono::system_clock::now();
+		frame.data = data;
+		impl->push_frame(frame);
+	}
 }
 
-void VideoStreamer::_on_frame_ready(const PackedByteArray &p_data, uint64_t p_capture_start_usec, uint64_t p_dispatch_usec, uint64_t p_async_issued_usec) {
+void VideoStreamer::_on_frame_ready(const PackedByteArray &p_data) {
 	if (!running || !impl) {
 		return;
 	}
-	VideoStreamerImpl::QueuedFrame item;
-	item.data = p_data;
-	item.capture_start_usec = p_capture_start_usec;
-	item.dispatch_usec = p_dispatch_usec;
-	item.async_issued_usec = p_async_issued_usec;
-	item.readback_done_usec = OS::get_singleton()->get_ticks_usec();
-	impl->push_frame(item);
+
+	TracableFrame frame;
+	{
+		MutexLock<BinaryMutex> lock(impl->pending_readback_mutex);
+		if (impl->pending_readback.empty()) {
+			return;
+		}
+		frame = impl->pending_readback.front();
+		impl->pending_readback.pop_front();
+	}
+	frame.readback_done = std::chrono::system_clock::now();
+	frame.data = p_data;
+	impl->push_frame(frame);
 }
 
 int VideoStreamer::get_dropped_frame_count() const {
@@ -559,9 +611,11 @@ void VideoStreamer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_destination", "host", "port"), &VideoStreamer::set_destination);
 	ClassDB::bind_method(D_METHOD("set_source_texture", "texture"), &VideoStreamer::set_source_texture);
 	ClassDB::bind_method(D_METHOD("set_sdp_path", "path"), &VideoStreamer::set_sdp_path);
+	ClassDB::bind_method(D_METHOD("set_use_async_readback", "enabled"), &VideoStreamer::set_use_async_readback);
+	ClassDB::bind_method(D_METHOD("get_use_async_readback"), &VideoStreamer::get_use_async_readback);
 	ClassDB::bind_method(D_METHOD("start"), &VideoStreamer::start);
 	ClassDB::bind_method(D_METHOD("stop"), &VideoStreamer::stop);
-	ClassDB::bind_method(D_METHOD("capture_frame"), &VideoStreamer::capture_frame);
+	ClassDB::bind_method(D_METHOD("capture_frame", "current_barcode_ts"), &VideoStreamer::capture_frame);
 	ClassDB::bind_method(D_METHOD("is_running"), &VideoStreamer::is_running);
 	ClassDB::bind_method(D_METHOD("get_dropped_frame_count"), &VideoStreamer::get_dropped_frame_count);
 
